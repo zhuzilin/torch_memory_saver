@@ -66,6 +66,8 @@ struct VMMAllocationMetadata {
     size_t cpu_backup_offset;
     bool enable_disk_backup;
     DiskBackupSlot disk;
+    // Size of the whole buffer cpu_backup points to (one contiguous mapped range).
+    size_t cpu_backup_size = 0;
 };
 #endif
 
@@ -116,6 +118,16 @@ public:
     void set_memory_margin_bytes(uint64_t value) {
         memory_margin_bytes_.store(value);
     }
+
+    // Keep CPU backups after resume so the next pause copies into them instead of
+    // allocating and pinning a new host buffer. Costs host memory equal to the backups.
+    void set_retain_cpu_backup(bool value) {
+        retain_cpu_backup_.store(value);
+    }
+
+    bool get_retain_cpu_backup() const {
+        return retain_cpu_backup_.load();
+    }
     uint8_t* get_cpu_backup_pointer(const uint8_t* query_gpu_ptr, uint64_t query_size);
     void set_disk_backup_dir(const std::string& dir) {
         const std::lock_guard<std::mutex> lock(allocator_metadata_mutex_);
@@ -136,6 +148,7 @@ private:
     std::atomic<uint64_t> next_vmm_logical_handle_ = 1;
 #endif
     std::atomic<uint64_t> memory_margin_bytes_ = 0;
+    std::atomic<bool> retain_cpu_backup_ = false;
 
     // Guarded by allocator_metadata_mutex_.
     DiskBackend disk_backend_;

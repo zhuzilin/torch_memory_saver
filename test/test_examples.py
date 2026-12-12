@@ -20,6 +20,7 @@ from examples import (
     nested_region,
     expandable_segments,
     disable_ipc,
+    retain_cpu_backup,
 )
 
 _HOOK_MODES = ["preload", "torch"]
@@ -38,6 +39,24 @@ def test_cuda_graph(hook_mode):
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)
 def test_cpu_backup(hook_mode):
     _test_core(cpu_backup.run, hook_mode=hook_mode)
+
+
+@pytest.mark.parametrize("hook_mode", _HOOK_MODES)
+def test_retain_cpu_backup(hook_mode):
+    _test_core(retain_cpu_backup.run, hook_mode=hook_mode)
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.version.cuda is None,
+    reason="expandable_segments requires a CUDA GPU",
+)
+def test_retain_cpu_backup_expandable_segments():
+    with (
+        change_env("TMS_INIT_ENABLE", "1"),
+        change_env("TMS_INIT_ENABLE_CPU_BACKUP", "1"),
+        change_env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True"),
+    ):
+        _test_core(retain_cpu_backup.run, hook_mode="preload")
 
 
 @pytest.mark.parametrize("hook_mode", _HOOK_MODES)

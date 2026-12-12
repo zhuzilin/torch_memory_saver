@@ -265,6 +265,17 @@ void set_memory_margin_bytes(uint64_t value) {
     TorchMemorySaver::instance().set_memory_margin_bytes(value);
 }
 
+void tms_set_retain_cpu_backup(bool retain_cpu_backup) {
+#if TMS_ROCM_LEGACY_CHUNKED
+    SIMPLE_CHECK(!retain_cpu_backup, "retain_cpu_backup is not supported on the ROCm 6.x legacy chunked path");
+#endif
+    TorchMemorySaver::instance().set_retain_cpu_backup(retain_cpu_backup);
+}
+
+bool tms_get_retain_cpu_backup() {
+    return TorchMemorySaver::instance().get_retain_cpu_backup();
+}
+
 void tms_pause(const char* tag) {
     std::string tag_str = (tag != nullptr) ? std::string(tag) : "";
     TorchMemorySaver::instance().pause(tag_str);

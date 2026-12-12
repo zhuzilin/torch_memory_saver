@@ -69,7 +69,14 @@ cudaError_t free_cpu_backup(void* ptr, CPUBackupKind kind) {
 }  // namespace
 
 TorchMemorySaver::TorchMemorySaver()
-    : disk_backend_(compute_disk_backup_dir_from_env(), compute_disk_chunk_bytes_from_env()) {}
+    : disk_backend_(compute_disk_backup_dir_from_env(), compute_disk_chunk_bytes_from_env()) {
+#if TMS_ROCM_LEGACY_CHUNKED
+    SIMPLE_CHECK(!get_bool_env_var("TMS_RETAIN_CPU_BACKUP"),
+                 "TMS_RETAIN_CPU_BACKUP is not supported on the ROCm 6.x legacy chunked path");
+#else
+    retain_cpu_backup_.store(get_bool_env_var("TMS_RETAIN_CPU_BACKUP"));
+#endif
+}
 
 TorchMemorySaver &TorchMemorySaver::instance() {
     static TorchMemorySaver instance;
@@ -476,20 +483,41 @@ void TorchMemorySaver::pause(const std::string& tag) {
             ++range_end;
         }
 
-        void* raw_backup = nullptr;
-        CPUBackupKind kind;
-        CUDA_ERROR_CHECK(allocate_cpu_backup(&raw_backup, backup_size, kind));
-        auto backup = std::shared_ptr<uint8_t>(
-            static_cast<uint8_t*>(raw_backup),
-            [kind](uint8_t* ptr) {
-                if (ptr != nullptr) {
-                    const cudaError_t result = free_cpu_backup(ptr, kind);
-                    if (result != cudaSuccess) {
-                        std::cerr << "[torch_memory_saver.cpp] Freeing VMM CPU backup failed: "
-                                  << cudaGetErrorString(result) << std::endl;
-                    }
+        // A backup retained by the last resume is reused when this range covers
+        // exactly the allocations it was taken from, at the same offsets.
+        std::shared_ptr<uint8_t> backup;
+        if (first.cpu_backup != nullptr && first.cpu_backup_offset == 0 &&
+            first.cpu_backup_size == backup_size) {
+            backup = first.cpu_backup;
+            size_t expected_offset = 0;
+            for (auto check_it = mapping_it; check_it != range_end; ++check_it) {
+                const VMMAllocationMetadata& metadata =
+                    vmm_allocation_metadata_.at(check_it->second);
+                if (metadata.cpu_backup != first.cpu_backup ||
+                    metadata.cpu_backup_offset != expected_offset) {
+                    backup = nullptr;
+                    break;
                 }
-            });
+                expected_offset += metadata.map_size;
+            }
+        }
+        if (backup == nullptr) {
+            void* raw_backup = nullptr;
+            CPUBackupKind kind;
+            CUDA_ERROR_CHECK(allocate_cpu_backup(&raw_backup, backup_size, kind));
+            backup = std::shared_ptr<uint8_t>(
+                static_cast<uint8_t*>(raw_backup),
+                [kind](uint8_t* ptr) {
+                    if (ptr != nullptr) {
+                        const cudaError_t result = free_cpu_backup(ptr, kind);
+                        // A retained backup may outlive the CUDA runtime at process exit.
+                        if (result != cudaSuccess && result != cudaErrorCudartUnloading) {
+                            std::cerr << "[torch_memory_saver.cpp] Freeing VMM CPU backup failed: "
+                                      << cudaGetErrorString(result) << std::endl;
+                        }
+                    }
+                });
+        }
         CUDA_ERROR_CHECK(cudaMemcpy(
             backup.get(),
             reinterpret_cast<void*>(backup_begin),
@@ -502,6 +530,7 @@ void TorchMemorySaver::pause(const std::string& tag) {
                 vmm_allocation_metadata_.at(assign_it->second);
             metadata.cpu_backup = backup;
             metadata.cpu_backup_offset = backup_offset;
+            metadata.cpu_backup_size = backup_size;
             backup_offset += metadata.map_size;
         }
         mapping_it = range_end;
@@ -538,6 +567,7 @@ void TorchMemorySaver::resume(const std::string& tag) {
 
 #else
     const std::lock_guard <std::mutex> lock(allocator_metadata_mutex_);
+    const bool retain_cpu_backup = retain_cpu_backup_.load();
 
     for (auto it = allocation_metadata_.begin(); it != allocation_metadata_.end(); ++it) {
         void *ptr = it->first;
@@ -569,10 +599,11 @@ void TorchMemorySaver::resume(const std::string& tag) {
             // TODO may use cudaMemcpyAsync if needed
             CUDA_ERROR_CHECK(cudaMemcpy(ptr, metadata.cpu_backup, metadata.raw_size, cudaMemcpyHostToDevice));
 
-            // TODO may provide a flag to choose whether to free immediately
-            // (users may want to lazily free to reduce re-alloc time)
-            CUDA_ERROR_CHECK(free_cpu_backup(metadata.cpu_backup, metadata.cpu_backup_kind));
-            metadata.cpu_backup = nullptr;
+            // A retained backup is refreshed in place by the next pause and freed with the allocation.
+            if (!retain_cpu_backup) {
+                CUDA_ERROR_CHECK(free_cpu_backup(metadata.cpu_backup, metadata.cpu_backup_kind));
+                metadata.cpu_backup = nullptr;
+            }
         } else if (metadata.enable_disk_backup) {
             disk_backend_.onload(ptr, metadata.raw_size, metadata.disk);
         }
@@ -634,8 +665,11 @@ void TorchMemorySaver::resume(const std::string& tag) {
                 metadata.cpu_backup.get() + metadata.cpu_backup_offset,
                 metadata.map_size,
                 cudaMemcpyHostToDevice));
-            metadata.cpu_backup.reset();
-            metadata.cpu_backup_offset = 0;
+            if (!retain_cpu_backup) {
+                metadata.cpu_backup.reset();
+                metadata.cpu_backup_offset = 0;
+                metadata.cpu_backup_size = 0;
+            }
         } else if (metadata.enable_disk_backup) {
             disk_backend_.onload(ptr, metadata.map_size, metadata.disk);
         }
